@@ -663,7 +663,17 @@ if [ "${TA_SYNC:-0}" -eq 1 ]; then
   #   stable 线 version.txt=3.6.0     → 用 .post<日期> → 3.6.0.post20260929
   VERDATE=$(printf '%s' "$STAMP" | tr -cd '0-9' | cut -c1-8)
   [ ${#VERDATE} -eq 8 ] || VERDATE=$(date +%Y%m%d)
-  if grep -qi dev "$TA_REPO/version.txt" 2>/dev/null; then VSFX="$VERDATE"; else VSFX=".post$VERDATE"; fi
+  # 版本后缀按 version.txt 的基名决定：
+  #   3.6.0-dev  → <date>      （3.6.0-dev20261215 归一化成 .dev20261215）
+  #   3.6.0.post → <date>      （3.6.0.post20261215）
+  #   3.6.0      → .post<date> （3.6.0.post20261215）
+  # 上游 main-dev 的 version.txt 改成 3.6.0.post 后，旧逻辑只判 "dev"，会再拼一个 .post
+  # → 3.6.0.post.post<date>（PEP440 非法）→ bdist_wheel 直接 InvalidVersion
+  case "$(tr -d '[:space:]' < "$TA_REPO/version.txt" 2>/dev/null)" in
+    *dev*)  VSFX="$VERDATE" ;;
+    *post*) VSFX="$VERDATE" ;;
+    *)      VSFX=".post$VERDATE" ;;
+  esac
   fixup_bufferization_api
   log "[TA] 构建 wheel（入口 $ENTRY，bishengir 注入=$([ $NPUIR_OK -eq 1 ] && echo 是 || echo 否)，版本后缀=${VSFX}，基础版本=$(cat "$TA_REPO/version.txt" 2>/dev/null)）"
   # ~/.local/bin 前置：真 ccache 4.14.3 装在那里（Triton 构建走 TRITON_BUILD_WITH_CCACHE=true，从 PATH 取 ccache）
