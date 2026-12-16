@@ -351,13 +351,27 @@ print(next((a['id'] for a in json.load(sys.stdin) if a['name'] in keys), ''))
 " $*; }
 
 UPLOADED=0
+SKIPPED_DIFF=0
 for i in "${ORDER[@]}"; do
   W=${WHLS[$i]}; ASSET_NAME=$(basename "$W")
   # GitHub 侧存的名字有两种可能：保留 '+'（上传时已 URL 编码）或被规范化成 '.'（历史/未编码），两种都比对
   KEYS=$(ASSET_KEYS_OF "$ASSET_NAME")
   EXIST=$(list_assets | asset_id_of $KEYS 2>/dev/null)
   if [ -n "$EXIST" ]; then
-    echo "publish: [${VARS[$i]}] asset 已存在（id=$EXIST），跳过上传"
+    # 同名已存在：**跳过、不替换**（幂等）。但要对比大小并大声告警 ——
+    # 同名但内容不同通常是"两个变体撞名"（dev/stable 的 TA commit 相同）→ 后来的那个包被静默跳过。
+    EXIST_SIZE=$(list_assets | python3 -c "
+import json, sys
+keys = set(sys.argv[1:])
+print(next((a.get('size', 0) for a in json.load(sys.stdin) if a['name'] in keys), 0))
+" $KEYS)
+    LOCAL_SIZE=$(stat -c %s "$W" 2>/dev/null || echo 0)
+    if [ "$EXIST_SIZE" != "$LOCAL_SIZE" ]; then
+      echo "publish: [${VARS[$i]}] ⚠️ 同名 asset 已存在但大小不同（远端 ${EXIST_SIZE:-?} / 本地 ${LOCAL_SIZE:-?}）：跳过上传、**没有替换**；如需替换先删旧 asset（id=$EXIST）"
+      SKIPPED_DIFF=$((SKIPPED_DIFF + 1))
+    else
+      echo "publish: [${VARS[$i]}] asset 已存在且大小相同（id=$EXIST），跳过上传"
+    fi
     continue
   fi
   echo "publish: [${VARS[$i]}] 上传 $ASSET_NAME ..."
@@ -375,4 +389,5 @@ for i in "${ORDER[@]}"; do
     echo "publish: ❌ 上传失败"; sed -n '1,3p' /tmp/wsdl_asset.json 2>/dev/null; exit 1
   fi
 done
+[ "$SKIPPED_DIFF" -gt 0 ] && echo "publish: ⚠️ 有 $SKIPPED_DIFF 个同名 asset 内容不同、被跳过（没有替换）—— 先删旧 asset 再重发"
 echo "publish: done（asset 上传 $UPLOADED 个 / 共 ${#ORDER[@]} 个变体）"
