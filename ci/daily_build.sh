@@ -671,7 +671,13 @@ if [ "${TA_SYNC:-0}" -eq 1 ]; then
   # → 3.6.0.post.post<date>（PEP440 非法）→ bdist_wheel 直接 InvalidVersion
   case "$(tr -d '[:space:]' < "$TA_REPO/version.txt" 2>/dev/null)" in
     *dev*)  VSFX="$VERDATE" ;;
-    *post*) VSFX="$VERDATE" ;;
+    *post*)
+      # 上游把 main-dev 的 version.txt 改成 3.6.0.post 之后，dev 与 stable 的版本形式一样
+      # （都是 3.6.0.post<日期>+git<TA sha>）→ 万一两条线 TA commit 相同就撞文件名，
+      # 后发的 publish 会"已存在 → 跳过"，那个变体当天就丢了。
+      # 给 dev 线加 .dev 标记，保证两条线永远不同名（stable 保持 3.6.0.post<日期>+git…）。
+      if [ "${VARIANT:-}" = "dev" ]; then VSFX="${VERDATE}.dev"; else VSFX="$VERDATE"; fi
+      ;;
     *)      VSFX=".post$VERDATE" ;;
   esac
   fixup_bufferization_api
