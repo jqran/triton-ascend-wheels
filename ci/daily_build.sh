@@ -507,6 +507,20 @@ bootstrap_repo "$NP_REPO" https://gitcode.com/Ascend/AscendNPU-IR.git "$NP_BRANC
 [ "$NP_SYNC" -eq 1 ] && update_submodules "$NP_REPO" "AscendNPU-IR"
 [ "$TA_SYNC" -eq 1 ] && update_submodules "$TA_REPO" "triton-ascend"
 
+# 一天一包：当天已经成功出过包 → 除非 FORCE=1，否则不再重编。
+# （手动再跑一次 all 时，若 NPUIR master 在前一天构建后又进过 commit，就会重编出同名不同内容的包；
+#   一包一天，别让它反复覆盖。）
+if [ "${FORCE:-0}" != "1" ] && [ -f "$STATE/last_run.txt" ]; then
+  lr_line=$(tail -1 "$STATE/last_run.txt")
+  lr_day=$(printf '%s' "$lr_line" | cut -c1-10 | tr -d '-')
+  lr_status=$(printf '%s' "$lr_line" | sed -n 's/.* status=\([^ ]*\).*/\1/p')
+  if [ "$lr_day" = "${STAMP:-$(date +%Y%m%d)}" ] && [ "$lr_status" = "OK" ]; then
+    log "当天（$lr_day）已成功构建过（status=$lr_status）→ 跳过本轮；要重建用 FORCE=1"
+    echo "$(date '+%F %T') variant=$VARIANT status=SKIPPED_UNCHANGED out=$(readlink -f "$OUT/latest-$VARIANT" 2>/dev/null) log=$LOG" > "$STATE/last_run.txt"
+    exit 0
+  fi
+fi
+
 # 与上次成功构建完全同 commit 时跳过（FORCE=1 强制重建）
 if [ "${FORCE:-0}" != "1" ] && [ "$TA_SYNC" -eq 1 ] && [ "$NP_SYNC" -eq 1 ] && [ -f "$STATE/last_success.txt" ]; then
   read -r LAST_TA LAST_NP < "$STATE/last_success.txt" 2>/dev/null || true
