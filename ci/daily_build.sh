@@ -110,6 +110,19 @@ if [ "$VARIANT" = "all" ]; then
     else
       echo "[$(date '+%F %T')] ========== 没有可发布的产物，跳过发布 =========="
     fi
+    # 发布完立刻触发一次 a5 镜像同步：cron 的 30 分钟槽（:05/:35）可能正好撞在发布尾巴上
+    # （实测 01:05 槽撞上 → C4 构建进程还在 / C5 asset 还没出现 → NOT_READY → 只能干等下一个槽）。
+    # 不带 --force：当天已同步过会自己跳过（幂等）；失败不致命，cron 仍是兜底。
+    if [ "$PUB_RC" = "0" ] && [ -f "$W/a5_sync_service.py" ] && [ "${SYNC_AFTER_PUBLISH:-1}" = "1" ]; then
+      echo "[$(date '+%F %T')] ========== 发布后触发镜像同步 =========="
+      WSD_X86_ROOT="$W" nice -n 10 /usr/bin/python3 "$W/a5_sync_service.py" --once >>"$W/logs/a5_sync_cron.log" 2>&1
+      src=$?
+      if [ "$src" = "0" ]; then
+        echo "[$(date '+%F %T')] ========== 镜像同步完成 =========="
+      else
+        echo "[$(date '+%F %T')] ========== 镜像同步未完成（退出码 $src，cron 会继续兜底） =========="
+      fi
+    fi
   fi
   # ---- 失败看板：汇总两条线 + 发布结果 → state/health.txt + state/ATTENTION（登录即可见）----
   OV=OK; DET=""; NSKIP=0; NRAN=0; NOCLEAR=0
