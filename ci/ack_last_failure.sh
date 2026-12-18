@@ -7,7 +7,7 @@
 set -u
 W=${WS_DAILY_ROOT:-$HOME/ws_daily}
 A=$W/state/ATTENTION              # 构建失败
-AS=$W/state/ATTENTION.sync        # a5 同步异常
+AS=$W/state/ATTENTION.sync        # 镜像同步异常
 if [ ! -e "$A" ] && [ ! -e "$AS" ]; then
   echo "没有待确认的提示（$A、$AS 都不存在）"
   exit 0

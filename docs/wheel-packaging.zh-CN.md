@@ -185,7 +185,7 @@ def _get_npucompiler_path():
 |---|---|---|
 | `TRITON_ASCEND_BISHENGIR_PATH` | `daily_build.sh`（`BISH=`） | **payload 目录**（含 `bin/`、`lib/`）；设了才有合一包 |
 | `TRITON_WHEEL_NAME` | `setup_patch.py` 默认 `triton_ascend` | wheel/包名前缀 → `triton_ascend-*.whl` |
-| `TRITON_WHEEL_VERSION_SUFFIX` | `daily_build.sh` | 版本后缀：dev 线 `<YYYYMMDD>`、stable 线 `.post<YYYYMMDD>` |
+| `TRITON_WHEEL_VERSION_SUFFIX` | `daily_build.sh` | 版本后缀：按 `version.txt` 分支，如 dev 线（基名 `3.6.0.post` 时）`<YYYYMMDD>.dev`、基名 `3.6.0-dev` 时 `<YYYYMMDD>`、stable 线 `<YYYYMMDD>` 或 `.post<YYYYMMDD>` |
 | `TRITON_BUILD_NPUIR` | 默认 `OFF` | 置 `ON` 则改为**在 TA 里编 NPUIR**（`build_npuir.py`），产物同样落到 `third_party/ascend/backend/bishengir` |
 | `TRITON_BUILD_WITH_CCACHE` | 默认 `true` | 让 cmake 用 ccache（系统里有 `ccache` 即可；没有就装一个，或在 PATH 上放个透传脚本） |
 | `TRITON_BUILD_WITH_CLANG_LLD` | 默认 `true` | 用 clang + lld 编 `_C` |
@@ -200,14 +200,16 @@ def _get_npucompiler_path():
 
 ```
 triton_ascend-<base><suffix>+git<sha8>-cp311-cp311-linux_x86_64.whl
-   base   = triton-ascend/version.txt 的内容（现在 3.6.0 / 3.6.0-dev）
-   suffix = dev 线：<YYYYMMDD>        → setuptools 归一化成 .dev<YYYYMMDD>
-            stable 线：.post<YYYYMMDD>
+   base   = triton-ascend/version.txt 的内容（如 3.6.0.post / 3.6.0 / 3.6.0-dev）
+   suffix = version.txt 含 dev  → <YYYYMMDD>        （归一化成 .dev<YYYYMMDD>）
+            version.txt 含 post → dev 线 <YYYYMMDD>.dev（归一化成 .post<YYYYMMDD>.dev0），stable 线 <YYYYMMDD>（.post<YYYYMMDD>）
+            其它（如 3.6.0）    → .post<YYYYMMDD>
    +git<sha8> = 该线当天的 triton-ascend commit
 ```
 
 - 从 2026-09-30 起版本号才带日期；**在那之前文件名不含日期**，而 `<sha8>` 只是 TA 的 commit →
   可能出现"同一天不同内容但同名"（NPUIR 变了、TA 没变）。这份历史包袱见 `RELEASE_LOG.md`。
+- 2026-12-15 起：上游 `main-dev` 的 `version.txt` 改为 `3.6.0.post` 后，`daily_build.sh` 按 `version.txt` 基名分支并为 dev 线追加 `.dev` 标记（`3.6.0.post<YYYYMMDD>.dev0+git<sha8>`），确保两条线永不撞名。
 - **suffix 里不能带 `+`**：会和追加的 `+git` 组成两个加号，非法 PEP 440。
 - wheel 的 python/ABI 标签固定 `cp311-cp311`（构建环境是 conda `py311`）。
 - 校验口径：`python -c "import importlib.metadata as m; print(m.version('triton-ascend'))"`。
@@ -342,7 +344,7 @@ python -m venv --system-site-packages /tmp/v && /tmp/v/bin/pip install --no-deps
 | `lib/*.bc` 只增不减（旧产物残留） | 同一目录里出现两种命名/多代 `.bc` | payload 每次 `rm -rf` 重建 ✓；但 `$NP_BUILD/lib` 是"覆盖不删除"，异常时会残留 → 打包时已过滤 `*.linked.bc`，仍建议核对条目数 |
 | 多一层 `backend/` | 运行时找不到包内 `bishengir-compile`，静默用 PATH 上的旧版本 | payload 必须落到 `triton/backends/ascend/bishengir`（压平后路径），见 §3.4 |
 | 文件名不带日期（2026-09-30 之前） | 不同内容同名 | 现在版本号带日期 ✓ |
-| `TRITON_WHEEL_VERSION_SUFFIX` 带 `+` | `Invalid version` / 打包失败 | suffix 只能是 `<YYYYMMDD>` 或 `.post<YYYYMMDD>` |
+| `TRITON_WHEEL_VERSION_SUFFIX` 带 `+` | `Invalid version` / 打包失败 | suffix 不能含 `+`；按 `version.txt` 基名分支为 `<YYYYMMDD>`、`<YYYYMMDD>.dev` 或 `.post<YYYYMMDD>` |
 | 单测/额外子项目把 wheel 撐大或编挂 | 编得慢、依赖多 | `TRITON_APPEND_CMAKE_ARGS=-DTRITON_BUILD_UT=OFF`、`TRITON_BUILD_PROTON=OFF`、`TRITON_BUILD_TD=OFF` |
 | `-j512` 反而慢 | 全量重编耗时数小时 | 机器是多用户共用，`MAX_JOBS=64` |
 

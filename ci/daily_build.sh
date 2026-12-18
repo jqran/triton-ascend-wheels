@@ -8,18 +8,20 @@
 #   工作区：dev 沿用历史路径 ~/ws_daily/{src,build,payload,state}（保住热构建缓存）；stable 在 ~/ws_daily/stable/ 下
 #   共用：~/ws_daily/out（产物 + INDEX.md + latest-<variant> 软链）、~/ws_daily/logs
 #
-#   流程：同步两个仓库到最新（工作树强制干净、子模块更新）→ 容器 ubuntu20 内构建 AscendNPU-IR
-#   （bishengir-compile/opt + hivmc + 9 个模板库 .bc）→ 经上游 TRITON_ASCEND_BISHENGIR_PATH 打进 TA wheel
-#   （二合一）→ 打包到 out/<日期>_ta<sha8>_npuir<sha8>_<variant>/ → 发布到 GitHub release
+#   流程：同步两个仓库到最新（工作树强制干净、子模块更新）→ 默认宿主机直接构建 AscendNPU-IR
+#   （USE_CONTAINER=1 可切回容器模式；产出 bishengir-compile/opt + hivmc + 按优化级别模板库 .bc，当前 26 个）
+#   → 经上游 TRITON_ASCEND_BISHENGIR_PATH 打进 TA wheel（二合一）
+#   → 打包到 out/<日期>_ta<sha8>_npuir<sha8>_<variant>/ → 发布到 GitHub release → 可选触发 POST_PUBLISH_HOOK
 #
 #   发布口径（2026-09-24 起）：**一个日期一条 release**（tag = 日期，如 20260924），两条线各一个
 #   wheel asset —— GitHub 的 release 列表顺序不可设置，合并后页面每天一行、顺序天然固定。
 #   `all` 模式下两条线都构建完才发布（子进程用 PUBLISH_DEFER=1 跳过各自发布）；
 #   单跑 dev/stable 时构建完立即发布，会并入当天那条 release（说明按变体分节合并）。
+#   同日一天一包保护：当天已成功构建过则跳过（FORCE=1 强制重建）。
 #
-#   手动跑：~/ws_daily/daily_build.sh stable        （或 dev / all）
+#   手动跑：~/ws_daily/daily_build.sh stable        （或 dev / all / --selftest / --selftest-all）
 #   日志：  ~/ws_daily/logs/daily_<variant>_<日期>.log（发布日志 logs/publish_<日期>.log）
-#   开关： JOBS=64 FORCE=1 PUBLISH=0 KEEP_DAYS=14 KEEP_MIN=3 KEEP_PER_VARIANT=1
+#   开关： JOBS=64 FORCE=1 PUBLISH=0 KEEP_DAYS=14 KEEP_MIN=3 KEEP_PER_VARIANT=1 POST_PUBLISH_HOOK=...
 #   补跑特定 commit：STAMP=20261022 TA_COMMIT=<sha> NP_COMMIT=<sha> FORCE=1 PUBLISH=0 ./daily_build.sh dev
 #     （STAMP 决定版本号与产物目录日期；两个 *_COMMIT 不设时行为不变，仍跟分支 tip）
 # =============================================================================
@@ -29,16 +31,17 @@ W=${WS_DAILY_ROOT:-$HOME/ws_daily}
 VARIANT=${1:-${VARIANT:-dev}}
 
 # ---------------------------------------------------------------- 失败看板
-# 目的：构建出问题时，**登录 x86 就能立刻看到**（.bashrc 调 check_failure.sh 读状态）。
+# 目的：构建出问题时，**登录构建机就能立刻看到**（.bashrc 调 check_failure.sh 读状态）。
 #   state/health.txt   人读的最近一次状态（总体 + 各变体 + 日志路径）
 #   state/ATTENTION    存在 = 有待确认的问题；登录提示由它触发，ack_last_failure.sh 消除
 # 规则：FAIL / PARTIAL_TA_ONLY / CONTAINER_DOWN / 发布真失败 → 置 ATTENTION；
 #       只有「all 跑完且两条线都是 OK（不是 SKIPPED_UNCHANGED）」或手动 ack 才清除。
 mark_health() {   # $1=overall(OK|PARTIAL|FAIL|SKIPPED)  $2=detail  $3=clear(bool: 仅 all 且无跳过时为 1)
-  local overall=$1 detail=$2 clear=${3:-0} ts hstate
+  local overall=$1 detail=$2 clear=${3:-0} ts hs_dir hstate
   ts=$(date '+%F %T')
-  mkdir -p "$W/state"
-  hstate=$W/state/health.txt
+  hs_dir=${HEALTH_STATE_DIR:-$W/state}
+  mkdir -p "$hs_dir"
+  hstate=$hs_dir/health.txt
   {
     echo "updated: $ts"
     echo "overall: $overall"
@@ -52,8 +55,8 @@ mark_health() {   # $1=overall(OK|PARTIAL|FAIL|SKIPPED)  $2=detail  $3=clear(boo
     done
   } > "$hstate"
   case "$overall" in
-    FAIL|PARTIAL|CONTAINER_DOWN) printf '%s  overall=%s  %s\n' "$ts" "$overall" "$detail" > "$W/state/ATTENTION" ;;
-    *) [ "$clear" = 1 ] && rm -f "$W/state/ATTENTION" ;;
+    FAIL|PARTIAL|CONTAINER_DOWN) printf '%s  overall=%s  %s\n' "$ts" "$overall" "$detail" > "$hs_dir/ATTENTION" ;;
+    *) [ "$clear" = 1 ] && rm -f "$hs_dir/ATTENTION" ;;
   esac
   return 0
 }
@@ -61,14 +64,23 @@ mark_health() {   # $1=overall(OK|PARTIAL|FAIL|SKIPPED)  $2=detail  $3=clear(boo
 # all：串行跑两个变体（互不干扰，各自加锁）；两条线都建完后**一次性**发布成同一条 release
 if [ "$VARIANT" = "all" ]; then
   rc=0
+  STAMP=${STAMP:-$(date +%Y%m%d)}
+  export STAMP
   START_TS=$(date +%s)     # 用于判断某变体"本次是否真的跑过"（状态文件是否在本次之后被写过）
   PUBLISH_DEFER=1          # 子进程只构建不发布，否则会变成两条 release（旧口径）
   export PUBLISH_DEFER
+  if [ "${SELFTEST_CHILD:-0}" = "1" ]; then
+    HEALTH_STATE_DIR=$(mktemp -d)
+    export HEALTH_STATE_DIR
+    trap 'rm -rf "$HEALTH_STATE_DIR"' EXIT
+  fi
   for v in dev stable; do
     echo "[$(date '+%F %T')] ========== 变体 $v =========="
     # stderr 追加进该变体自己的日志：bash 自身的报错（语法外的运行时错误、unbound variable 等）
     # 不走 log()，cron 又会把 stderr 丢进 /dev/null —— 2026-10-05 的崩溃就是这样无声无息的
-    "$0" "$v" 2>>"${LOGDIR:-$W/logs}/daily_${v}_${STAMP:-$(date +%Y%m%d)}.log"
+    _errlog="${LOGDIR:-$W/logs}/daily_${v}_${STAMP}.log"
+    [ "${SELFTEST_CHILD:-0}" = "1" ] && _errlog="${LOGDIR:-$W/logs}/daily_selftest_${STAMP}.log"
+    "$0" "$v" 2>>"$_errlog"
     vrc=$?
     [ "$vrc" -ne 0 ] && rc=1
     echo "[$(date '+%F %T')] ========== 变体 $v 结束（rc=$vrc） =========="
@@ -76,8 +88,10 @@ if [ "$VARIANT" = "all" ]; then
 
   # ---- 发布：一个日期一条 release，把当天两条线的 wheel 一起发上去 ----
   PUB_RC=0                     # 0=成功/未启用；2=无凭据（预期，不算问题）；其它=真失败
-  if [ "${PUBLISH:-1}" = "1" ] && [ -x "$W/publish_release.sh" ]; then
-    PDIRS=()
+  PDIRS=()
+  if [ "${SELFTEST_CHILD:-0}" = "1" ]; then
+    echo "[$(date '+%F %T')] [selftest-all] 跳过真实发布与 post-publish 钩子"
+  elif [ "${PUBLISH:-1}" = "1" ] && [ -x "$W/publish_release.sh" ]; then
     for st in "$W/state/last_run.txt" "$W/stable/state/last_run.txt"; do
       [ -f "$st" ] || continue
       line=$(tail -1 "$st")
@@ -90,13 +104,13 @@ if [ "$VARIANT" = "all" ]; then
       # 只发「本次运行当天」的产物目录：本轮失败时状态文件里仍是上一版的 out=，
       # 不加这道过滤就会把昨天的包当成今天的重新发布一遍（2026-10-06 实测踩到）
       case "$(basename "${d:-none}")" in
-        "${STAMP:-$(date +%Y%m%d)}"*) ;;
+        "${STAMP}"*) ;;
         *) echo "[$(date '+%F %T')] 跳过非本日产物目录：${d:-无}（仅重发当天）"; continue ;;
       esac
       if [ -n "$d" ] && [ -d "$d" ] && ls "$d"/*.whl >/dev/null 2>&1; then PDIRS+=("$d"); fi
     done
     if [ ${#PDIRS[@]} -gt 0 ]; then
-      PLOG=$W/logs/publish_$(date +%Y%m%d).log
+      PLOG=$W/logs/publish_${STAMP}.log
       echo "[$(date '+%F %T')] ========== 发布 release（${#PDIRS[@]} 条线：$(basename -a "${PDIRS[@]}" | tr '\n' ' ')） =========="
       if "$W/publish_release.sh" "${PDIRS[@]}" >"$PLOG" 2>&1; then
         PUB_RC=0
@@ -109,19 +123,6 @@ if [ "$VARIANT" = "all" ]; then
       grep -E "^publish:" "$PLOG" 2>/dev/null | tail -6
     else
       echo "[$(date '+%F %T')] ========== 没有可发布的产物，跳过发布 =========="
-    fi
-    # 发布完立刻触发一次 a5 镜像同步：cron 的 30 分钟槽（:05/:35）可能正好撞在发布尾巴上
-    # （实测 01:05 槽撞上 → C4 构建进程还在 / C5 asset 还没出现 → NOT_READY → 只能干等下一个槽）。
-    # 不带 --force：当天已同步过会自己跳过（幂等）；失败不致命，cron 仍是兜底。
-    if [ "$PUB_RC" = "0" ] && [ -f "$W/a5_sync_service.py" ] && [ "${SYNC_AFTER_PUBLISH:-1}" = "1" ]; then
-      echo "[$(date '+%F %T')] ========== 发布后触发镜像同步 =========="
-      WSD_X86_ROOT="$W" nice -n 10 /usr/bin/python3 "$W/a5_sync_service.py" --once >>"$W/logs/a5_sync_cron.log" 2>&1
-      src=$?
-      if [ "$src" = "0" ]; then
-        echo "[$(date '+%F %T')] ========== 镜像同步完成 =========="
-      else
-        echo "[$(date '+%F %T')] ========== 镜像同步未完成（退出码 $src，cron 会继续兜底） =========="
-      fi
     fi
   fi
   # ---- 失败看板：汇总两条线 + 发布结果 → state/health.txt + state/ATTENTION（登录即可见）----
@@ -158,6 +159,24 @@ if [ "$VARIANT" = "all" ]; then
   CLEAR=0
   [ "$OV" = OK ] && [ "$NSKIP" -eq 0 ] && [ "$NOCLEAR" -eq 0 ] && CLEAR=1   # 都真跑成功才清提示
   mark_health "$OV" "$DET" "$CLEAR"
+  if [ "${SELFTEST_CHILD:-0}" != "1" ] && [ ${#PDIRS[@]} -gt 0 ]; then
+    if [ -x "$W/check_snapshots.py" ]; then
+      echo "[$(date '+%F %T')] ========== commit 快照核对（非阻断） =========="
+      WS_DAILY_ROOT="$W" python3 "$W/check_snapshots.py" --date "$STAMP" || true
+    fi
+    # 在 health.txt 更新完毕后再触发 post-publish 钩子（如内部镜像同步），避免同步脚本误判构建尚未结束
+    POST_PUBLISH_HOOK=${POST_PUBLISH_HOOK:-$W/post_publish_hook.sh}
+    if [ "$PUB_RC" = "0" ] && [ "${SYNC_AFTER_PUBLISH:-1}" = "1" ] && [ -x "$POST_PUBLISH_HOOK" ]; then
+      echo "[$(date '+%F %T')] ========== 发布后触发 post-publish 钩子 =========="
+      WS_DAILY_ROOT="$W" POST_PUBLISH_STAMP="$STAMP" "$POST_PUBLISH_HOOK"
+      src=$?
+      if [ "$src" = "0" ]; then
+        echo "[$(date '+%F %T')] ========== post-publish 钩子完成 =========="
+      else
+        echo "[$(date '+%F %T')] ========== post-publish 钩子退出码 $src（非致命，定时任务会继续兜底） =========="
+      fi
+    fi
+  fi
   case "$OV" in
     OK)
       echo "[$(date '+%F %T')] ========== 失败看板 overall=OK（$DET）$([ $CLEAR = 1 ] && echo '，已清除登录提示') =========="
@@ -188,14 +207,15 @@ STATE=$ROOT/state
 OUT=$W/out
 LOGDIR=$W/logs
 
-USE_CONTAINER=${USE_CONTAINER:-0}   # 2026-11-06 起默认在 x86 宿主机直接编（docker.sock 已变 root:root 0600，普通账户不可用）
+USE_CONTAINER=${USE_CONTAINER:-0}   # 2026-11-06 起默认在宿主机直接构建（USE_CONTAINER=1 可切回容器模式）
 CONTAINER=${CONTAINER:-ubuntu20}
 CONTAINER_USER=${CONTAINER_USER:-$(id -un)}   # 容器内以当前用户执行
 JOBS=${JOBS:-64}
 KEEP_DAYS=${KEEP_DAYS:-14}
 KEEP_MIN=${KEEP_MIN:-3}
-# LLVM 选择：优先"容器内用 pin + third_party/ascend/patch/llvm_patch_<pin>.patch 重建"的那套
-# （GitHub 官方 CI 就是这个口径：补丁会补回 Bufferization_ToMemrefOp，并把 ToTensorOp 的 printer
+KEEP_PER_VARIANT=${KEEP_PER_VARIANT:-1}
+# LLVM 选择：优先用 pin + third_party/ascend/patch/llvm_patch_<pin>.patch 重建的那套
+# （GitHub 官方 CI 就是这个口径：补丁会补回 Bufferization_ToMemrefOp 与 HiF8，并把 ToTensorOp 的 printer
 #  改成 bishengir 能吃的短形式 `: memref<...>`；缺这两点时 dev 编不过 / kernel 在 bishengir 解析失败）。
 # 没有重建版就退回旧的未打补丁版（仍能用，但会有上述兼容问题，check_llvm 会告警）。
 if [ -z "${LLVM_PREBUILT:-}" ]; then
@@ -204,13 +224,9 @@ if [ -z "${LLVM_PREBUILT:-}" ]; then
   done
 fi
 LLVM_PREBUILT=${LLVM_PREBUILT:-$HOME/workspace/llvm}
-# 【2026-11-17 已移除】stable 线原先钉旧 CANN（2026-09-22 的 cann-9.3.0），理由是 stable 分支的
-#   BishengLlcBridge.cpp 只认老枚举 BISHENG_LLC_OK/_BAD_STATE/_AUX_ERROR/_IO_ERROR。
-# 但 stable 已 merge !5146（sync1116，1389120d）：现在两个文件都只用**新**枚举
-#   （BishengLlcBridge.cpp 5 处、A5/HIVMCMainA5.cpp 2 处 都是 BISHENG_LLC_VF_STACK_OVERFLOW 等），
-#   而旧 CANN **连 bisheng-llc.h 都没有** → 钉旧 CANN 反而编不过（hivmc 链接失败）。
-# 所以两条线统一用 ~/Ascend/cann（当前 -> Ascend-20261104/cann-9.3.0）。若将来 stable 又出现老枚举依赖，再加回。
-CANN_ROOT=${CANN_ROOT:-$(readlink -f "$HOME/Ascend/cann")}   # 安装器维护的软链；2026-11-09 起 -> Ascend-20261104/cann-9.3.0
+# 【2026-11-17 已移除】stable 线原先钉旧 CANN 的逻辑已删除：stable 合并适配后，两条线统一用 ~/Ascend/cann。
+# 若将来 stable 又出现老枚举依赖，再按需加回。
+CANN_ROOT=${CANN_ROOT:-$(readlink -f "$HOME/Ascend/cann")}   # 安装器维护的 CANN 软链（如 ~/Ascend/cann）
 CANN_ENV=${CANN_ENV:-$CANN_ROOT/set_env.sh}
 CANN_BISHENG=${CANN_BISHENG:-$CANN_ROOT/tools/bisheng_compiler/bin}
 LLVM_SEED=${LLVM_SEED:-$HOME/workspace/AscendNPU-IR/third-party/llvm-project}
@@ -221,9 +237,11 @@ LOG=$LOGDIR/daily_${VARIANT}_$STAMP.log
 OUTDIR=""
 mkdir -p "$LOGDIR" "$OUT" "$STATE" "$ROOT/src" "$ROOT/build"
 
-# 单实例锁（按变体；all 模式下两个变体各自加锁、串行执行）
-exec 9>"$STATE/lock"
-flock -n 9 || { echo "[$(date '+%F %T')] [$VARIANT] 已有实例在运行，本轮跳过"; exit 0; }
+# 单实例锁（按变体；all 模式下两个变体各自加锁、串行执行；自检模式不构建，跳过构建锁）
+if [ "$VARIANT" != "--selftest" ] && [ "$VARIANT" != "--selftest-all" ] && [ "${SELFTEST_CHILD:-0}" != "1" ]; then
+  exec 9>"$STATE/lock"
+  flock -n 9 || { echo "[$(date '+%F %T')] [$VARIANT] 已有实例在运行，本轮跳过"; exit 0; }
+fi
 
 log() { echo "[$(date '+%F %T')] [$VARIANT] $*" | tee -a "$LOG"; }
 in_container() {
@@ -233,15 +251,14 @@ in_container() {
     nice -n 10 bash -lc "$1"      # 宿主机模式（默认）
   fi
 }
-: > "$STATE/stubbed_srcs.txt"
 
-# 容器兜底：distrobox 容器重启策略是 no，机器重启后不一定在跑
+# 容器兜底：容器重启策略可能是 no，机器重启后不一定在跑
 ensure_container() {
   if [ "${USE_CONTAINER:-0}" != "1" ]; then
     log "宿主机模式（USE_CONTAINER=0）：跳过容器检查"
     return 0
   fi
-  if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER"; then
+  if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -x "$CONTAINER" >/dev/null; then
     log "容器 $CONTAINER 未运行 → 尝试 docker start"
     docker start "$CONTAINER" >>"$LOG" 2>&1 || log "⚠️ docker start 失败（重启后若用户会话未建立，挂载点可能缺失）"
     for _ in $(seq 1 12); do
@@ -259,18 +276,42 @@ ensure_container() {
   fi
 }
 
+# ---- 探测实际构建环境 OS / glibc ----
+BUILD_ENV_STR=""
+detect_build_env() {
+  local info os glibc
+  info=$(in_container '
+    os=$(. /etc/os-release 2>/dev/null && printf "%s" "${PRETTY_NAME:-unknown}")
+    glibc=$(ldd --version 2>&1 | head -n1 | grep -oE "[0-9]+\.[0-9]+" | tail -n1 || printf "?")
+    printf "%s|%s" "$os" "$glibc"
+  ' 2>/dev/null || echo "unknown|?")
+  os=${info%%|*}
+  glibc=${info#*|}
+  [ -n "$os" ] || os="unknown"
+  [ -n "$glibc" ] || glibc="?"
+  if [ "${USE_CONTAINER:-0}" = "1" ]; then
+    BUILD_ENV_STR="container:$CONTAINER ($os / glibc $glibc)"
+  else
+    BUILD_ENV_STR="host ($os / glibc $glibc)"
+  fi
+}
+
 # ---- 网络/代理策略（2026-09-30 事故）------------------------------------------------
-# 背景：`~/.gitconfig` 里配了 `http(s).proxy=http://127.0.0.1:7897`，那是**别的用户**在本机跑的
-#       代理进程；它一不在，git 就在 0 ms 内全部失败（"Couldn't connect to server"）→ 整晚不出包。
+# 背景：若 ~/.gitconfig 里配置了不可达的 http(s).proxy，git 会在 0 ms 内全部失败
+#       （"Couldn't connect to server"）→ 整晚不出包。
 # 规则：探测配置里的代理是否真的可连（≤3 s）：可连就照旧走它（通常更快），
 #       连不上就临时禁用代理直连（实测直连可用），并把实际模式写进日志/BUILD_INFO。
 GIT_NET_MODE="未探测"
 PROXY_OPTS=()
 probe_git_proxy() {
   local p h port
-  p=$(git config --get http.proxy 2>/dev/null)
+  p=$(git config --get https.proxy 2>/dev/null || true)
+  [ -n "$p" ] || p=$(git config --get http.proxy 2>/dev/null || true)
   if [ -z "$p" ]; then PROXY_OPTS=(); GIT_NET_MODE="无代理（直连）"; return 0; fi
   h=${p#*://}; h=${h%%/*}; port=${h##*:}; h=${h%%:*}
+  if [ "$port" = "$h" ]; then
+    case "$p" in https://*) port=443 ;; *) port=80 ;; esac
+  fi
   if timeout 3 bash -c "exec 3<>/dev/tcp/$h/$port" 2>/dev/null; then
     PROXY_OPTS=(); GIT_NET_MODE="代理可用（$p）"
   else
@@ -298,23 +339,26 @@ gitnet() {
 
 # ---- LLVM 前置检查 ----
 # 官方口径（2026-10-23 查清）：TA 的 C++ 用「pin 的 LLVM + third_party/ascend/patch/llvm_patch_<pin>.patch」，
-# 补丁会往 MLIR 里补回 Bufferization_ToMemrefOp 等旧 API；缺补丁时上游只要用到旧名就编不过
-# （表现：dev 失败、stable 正常、日志里 "no member named 'ToMemrefOp' in namespace 'mlir::bufferization'"）
+# 补丁会往 MLIR 里补回 Bufferization_ToMemrefOp 与 HiF8 等定义；缺补丁时上游只要用到就编不过
+# （表现：dev 失败、stable 正常、日志里 "no member named 'ToMemrefOp'" 或 "Variable not defined: 'HiF8'"）
 check_llvm() {
   local bc="$LLVM_PREBUILT/include/mlir/Dialect/Bufferization/IR/BufferizationOps.td"
-  local ver; ver=$("$LLVM_PREBUILT/bin/llvm-config" --version 2>/dev/null || echo "?")
-  if [ -f "$bc" ] && grep -q "def Bufferization_ToMemrefOp" "$bc"; then
-    log "LLVM: $LLVM_PREBUILT ($ver) 含 Ascend 补丁 ✓（ToMemrefOp 可用）"
+  local tc="$LLVM_PREBUILT/include/mlir/IR/CommonTypeConstraints.td"
+  local ver has_tomemref=0 has_hif8=0
+  ver=$("$LLVM_PREBUILT/bin/llvm-config" --version 2>/dev/null || echo "?")
+  if [ -f "$bc" ] && grep -q "def Bufferization_ToMemrefOp" "$bc"; then has_tomemref=1; fi
+  if [ -f "$tc" ] && grep -q "def HiF8" "$tc"; then has_hif8=1; fi
+  if [ "$has_tomemref" -eq 1 ] && [ "$has_hif8" -eq 1 ]; then
+    log "LLVM: $LLVM_PREBUILT ($ver) 含 Ascend 补丁 ✓（ToMemrefOp + HiF8 可用）"
   else
-    log "⚠️ LLVM: $LLVM_PREBUILT ($ver) 缺 Ascend 补丁 ✗（无 Bufferization_ToMemrefOp）"
-    log "   → 上游代码若用旧 bufferization API 会编不过；官方口径是 pin + third_party/ascend/patch/llvm_patch_<pin>.patch"
+    local miss=""
+    [ "$has_tomemref" -eq 1 ] || miss="$miss Bufferization_ToMemrefOp"
+    [ "$has_hif8" -eq 1 ] || miss="$miss HiF8"
+    log "⚠️ LLVM: $LLVM_PREBUILT ($ver) 补丁不完整 ✗（缺:${miss}）"
+    log "   → 上游代码若依赖缺失定义会编不过；官方口径是 pin + third_party/ascend/patch/llvm_patch_<pin>.patch"
   fi
 }
 
-# ---- 本地兼容修补：LLVM 未打 Ascend 补丁时，把 third_party/ascend 里的旧 bufferization API 名改回新名 ----
-# 背景（2026-10-23 查清）：官方 LLVM = pin + third_party/ascend/patch/llvm_patch_<pin>.patch（补回 ToMemrefOp）；
-# 我们的 LLVM 是未打补丁的（只有 ToBufferOp）。上游 #2707 把代码改回旧 API 名后 dev 就编不过。
-# 该修补等价于用回 #2707 之前的代码（那时 nightly 正常出包）；LLVM 换成官方补丁版后这里自动不生效。
 # ---- ccache 路径自愈 ----
 # Triton / NPUIR 的 CMake 会把 `which ccache` 的**绝对路径**写进 CMakeCache.txt 和 build.ninja；
 # 之后 ccache 一挪位置（2026-11-09 从 ~/bin 挪到 ~/.local/bin），cmake --build 就直接 exit 127（找不到工具）。
@@ -331,7 +375,7 @@ fixup_stale_ccache() {
   for f in "$TA_REPO"/build/cmake.*/CMakeCache.txt "$TA_REPO"/build/cmake.*/build.ninja \
            "$NP_BUILD"/CMakeCache.txt "$NP_BUILD"/build.ninja; do
     [ -f "$f" ] || continue
-    for cur in $(grep -ohE '/[^ "]*/ccache' "$f" 2>/dev/null | sort -u); do
+    for cur in $(grep -ohE "/[^ \"=:;']*/ccache" "$f" 2>/dev/null | sort -u); do
       [ -x "$cur" ] && continue
       sed -i "s|$cur|$cc|g" "$f" 2>/dev/null && {
         log "[ccache] 修正失效路径：$cur → $cc（${f#$ROOT/}）"
@@ -342,10 +386,14 @@ fixup_stale_ccache() {
   [ "$fixed" = 1 ] || log "[ccache] 路径自检通过（$cc）"
 }
 
+# ---- 本地兼容修补：LLVM 未打 Ascend 补丁时，把 third_party/ascend 里的旧 bufferization API 名改回新名 ----
+# 背景（2026-10-23 查清）：官方 LLVM = pin + third_party/ascend/patch/llvm_patch_<pin>.patch（补回 ToMemrefOp）；
+# 若 LLVM 未打补丁（只有 ToBufferOp），上游改回旧 API 名后会编不过。
+# 该修补等价于用回之前的代码；LLVM 换成官方补丁版后这里自动不生效。
 fixup_bufferization_api() {
   local root="$ROOT/src/triton-ascend" files
   # 只改 TA 仓**已跟踪**的源码（用 git grep，避免把 build/ 下的副本算进来）；
-  # 并**排除子模块** AscendNPU-IR（NPUIR 在容器里用它自己的 LLVM 编，不能动）
+  # 并**排除子模块** AscendNPU-IR（NPUIR 用它自己的 LLVM 编，不能动）
   files=$(git -C "$root" grep -l "bufferization::ToMemrefOp" -- '*.cc' '*.cpp' '*.h' '*.hpp' \
             ':!third_party/ascend/AscendNPU-IR' 2>/dev/null || true)
   [ -z "$files" ] && return 0
@@ -366,24 +414,121 @@ fixup_bufferization_api() {
   fi
 }
 
-# ---- 前置段自检（--selftest）：只跑「容器 + 网络探测」就退出，不构建 ----
+# ---- 版本后缀计算（供 TA wheel 与 selftest 复用）----
+# 参数：$1=version.txt 内容  $2=YYYYMMDD  $3=variant(dev|stable)
+compute_version_suffix() {
+  local base verdate=$2 var=${3:-}
+  base=$(printf '%s' "$1" | tr -d '[:space:]')
+  case "$base" in
+    *dev*)  printf '%s' "$verdate" ;;
+    *post*) if [ "$var" = "dev" ]; then printf '%s.dev' "$verdate"; else printf '%s' "$verdate"; fi ;;
+    *)      printf '.post%s' "$verdate" ;;
+  esac
+}
+
+# ---- NPUIR 源码顶替兜底还原（EXIT trap 安全网）----
+STUBBED_ABS_PATHS=()
+restore_stubbed_srcs() {
+  local s
+  for s in "${STUBBED_ABS_PATHS[@]-}"; do
+    [ -n "$s" ] && [ -f "$s.ws_daily_bak" ] && mv -f "$s.ws_daily_bak" "$s"
+  done
+}
+
+# ---- wheel 内 bishengir 工具链打包完整性校验 ----
+validate_wheel_bundle() {
+  python3 - "$1" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    names = set(z.namelist())
+req = [
+    "triton/backends/ascend/bishengir/bin/bishengir-compile",
+    "triton/backends/ascend/bishengir/bin/bishengir-opt",
+    "triton/backends/ascend/bishengir/bin/hivmc",
+]
+missing = [r for r in req if r not in names]
+bcs = [n for n in names if n.startswith("triton/backends/ascend/bishengir/lib/") and n.endswith(".bc")]
+if missing or not bcs:
+    print(f"missing={missing} bc_count={len(bcs)}")
+    sys.exit(1)
+bundled = [n for n in names if "bishengir/" in n]
+print(f"{len(bundled)} 项")
+PY
+}
+
+# ---- 清理过期产物（按变体/全局保留最新 KEEP_MIN 份 + 保护 latest-* 软链）----
+prune_bucket() {
+  local keep_days=$1 keep_min=$2 latest_dev=$3 latest_stable=$4
+  shift 4
+  local idx=0 dir
+  for dir in "$@"; do
+    idx=$((idx + 1))
+    [ "$idx" -le "$keep_min" ] && continue
+    [ -n "$latest_dev" ] && [ "$dir" = "$latest_dev" ] && continue
+    [ -n "$latest_stable" ] && [ "$dir" = "$latest_stable" ] && continue
+    if [ -n "$(find "$dir" -maxdepth 0 -mtime +"$keep_days" 2>/dev/null)" ]; then
+      log "[清理] 删除过期产物目录：$(basename "$dir")"
+      rm -rf "$dir"
+    fi
+  done
+  return 0
+}
+
+prune_old_outputs() {
+  local keep_days=${KEEP_DAYS:-14} keep_min=${KEEP_MIN:-3} per_var=${KEEP_PER_VARIANT:-1}
+  local latest_dev latest_stable d
+  latest_dev=$(readlink -f "$OUT/latest-dev" 2>/dev/null || true)
+  latest_stable=$(readlink -f "$OUT/latest-stable" 2>/dev/null || true)
+  local -a dev_dirs=() stable_dirs=() other_dirs=() all_dirs=()
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    if [ "$per_var" = "1" ]; then
+      case "$(basename "$d")" in
+        *_dev|*_dev_npuirFAILED)       dev_dirs+=("$d") ;;
+        *_stable|*_stable_npuirFAILED) stable_dirs+=("$d") ;;
+        *)                             other_dirs+=("$d") ;;
+      esac
+    else
+      all_dirs+=("$d")
+    fi
+  done < <(find "$OUT" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | awk -F/ '{print $NF "\t" $0}' | sort -r | cut -f2-)
+
+  if [ "$per_var" = "1" ]; then
+    if [ ${#dev_dirs[@]} -gt 0 ]; then prune_bucket "$keep_days" "$keep_min" "$latest_dev" "$latest_stable" "${dev_dirs[@]}"; fi
+    if [ ${#stable_dirs[@]} -gt 0 ]; then prune_bucket "$keep_days" "$keep_min" "$latest_dev" "$latest_stable" "${stable_dirs[@]}"; fi
+    if [ ${#other_dirs[@]} -gt 0 ]; then prune_bucket "$keep_days" "$keep_min" "$latest_dev" "$latest_stable" "${other_dirs[@]}"; fi
+  else
+    if [ ${#all_dirs[@]} -gt 0 ]; then prune_bucket "$keep_days" "$keep_min" "$latest_dev" "$latest_stable" "${all_dirs[@]}"; fi
+  fi
+  return 0
+}
+
+# ---- 前置段自检（--selftest）：只跑「前置探测 + 关键纯逻辑单测」就退出，不构建 ----
 # 起因（2026-10-05/06 两次整晚静默失败）：probe_git_proxy 的定义被放在调用点之后，
 # 调用时 command not found、紧接着 $GIT_NET_MODE 未绑定 → set -u 直接终止（rc=1），
 # 而 bash -n 查不出来、"source helper 单独测"也查不出来（没走真实脚本路径）。
 # 以后改完脚本，除了 bash -n，必须再跑一次：daily_build.sh --selftest
 if [ "$VARIANT" = "--selftest" ] || [ "${SELFTEST_CHILD:-0}" = "1" ]; then
-  SELFTEST_CHILD=1
+  _was_child=${SELFTEST_CHILD:-0}
   VARIANT=selftest
   LOG=$LOGDIR/daily_selftest_$STAMP.log
-  log "=== 前置段自检（容器 + 网络探测 + LLVM，不构建）==="
+  log "=== 前置段自检（环境 + 网络探测 + LLVM + ccache + 版本后缀，不构建）==="
   ensure_container
   probe_git_proxy
   check_llvm
+  detect_build_env
+  fixup_stale_ccache
+  log "构建环境：$BUILD_ENV_STR"
   log "源码获取网络模式：$GIT_NET_MODE"
-  check_llvm
+  # 版本后缀 4 组边界自测
+  [ "$(compute_version_suffix "3.6.0-dev" "20261218" "dev")" = "20261218" ] || { log "❌ compute_version_suffix dev-dash 失败"; exit 1; }
+  [ "$(compute_version_suffix "3.6.0.post" "20261218" "dev")" = "20261218.dev" ] || { log "❌ compute_version_suffix dev-post 失败"; exit 1; }
+  [ "$(compute_version_suffix "3.6.0.post" "20261218" "stable")" = "20261218" ] || { log "❌ compute_version_suffix stable-post 失败"; exit 1; }
+  [ "$(compute_version_suffix "3.6.0" "20261218" "stable")" = ".post20261218" ] || { log "❌ compute_version_suffix stable-plain 失败"; exit 1; }
+  log "compute_version_suffix 4 组用例全部通过 ✓"
   log "✅ 前置段自检通过（无未定义变量/未定义函数）"
-  [ "$SELFTEST_CHILD" = "1" ] && { echo "[selftest] 前置段 OK（SELFTEST_CHILD，跳过构建）"; exit 0; }
-  echo "✅ 自检通过：GIT_NET_MODE=$GIT_NET_MODE"
+  [ "$_was_child" = "1" ] && { echo "[selftest] 前置段 OK（SELFTEST_CHILD，跳过构建）"; exit 0; }
+  echo "✅ 自检通过：GIT_NET_MODE=$GIT_NET_MODE  BUILD_ENV=$BUILD_ENV_STR"
   exit 0
 fi
 
@@ -395,13 +540,16 @@ if [ "$VARIANT" = "--selftest-all" ]; then
 fi
 
 FETCH_DEGRADED=""      # fetch 降级用本地引用的仓库名（记进日志与 BUILD_INFO）
+: > "$STATE/stubbed_srcs.txt"
 
 NPUIR_OK=1
 TA_OK=1
 log "==================== ws_daily 开始（$VARIANT） ===================="
-log "TA=$TA_BRANCH  NPUIR=$NP_BRANCH  执行=$([ "${USE_CONTAINER:-0}" = "1" ] && echo "容器:$CONTAINER" || echo "宿主机")  -j $JOBS  保留 ${KEEP_DAYS}天/最少${KEEP_MIN}份"
+log "TA=$TA_BRANCH  NPUIR=$NP_BRANCH  执行=$([ "${USE_CONTAINER:-0}" = "1" ] && echo "容器:$CONTAINER" || echo "宿主机")  -j $JOBS  保留 ${KEEP_DAYS}天/最少${KEEP_MIN}份/per_var=${KEEP_PER_VARIANT}"
 log "CANN=$CANN_ROOT  工作区=$ROOT"
 ensure_container
+detect_build_env
+log "构建环境：$BUILD_ENV_STR"
 probe_git_proxy
 log "源码获取网络模式：$GIT_NET_MODE"
 check_llvm
@@ -462,7 +610,7 @@ sync_repo() {
 
 has_submodule() {
   git -C "$1" config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null \
-    | awk '{print $2}' | grep -qx "$2"
+    | awk -v t="$2" '$2 == t {found=1} END {exit !found}'
 }
 
 update_submodules() {
@@ -499,6 +647,36 @@ update_submodules() {
   log "[$name] submodule 状态：$(git -C "$repo" submodule status 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
 }
 
+# 一天一包：当天已经成功出过包 → 除非 FORCE=1（且未指定 commit 补跑），否则不再重编。
+# 用独立的 last_ok_day.txt 记录，避免第二次跳过把 last_run.txt 写成 SKIPPED_UNCHANGED 后第三次又穿透重建。
+if [ "${FORCE:-0}" != "1" ] && [ -z "${TA_COMMIT:-}" ] && [ -z "${NP_COMMIT:-}" ]; then
+  _same_day_ok=0
+  if [ -f "$STATE/last_ok_day.txt" ] && [ "$(tr -d '[:space:]' < "$STATE/last_ok_day.txt" 2>/dev/null)" = "$STAMP" ]; then
+    _same_day_ok=1
+  elif [ -f "$STATE/last_run.txt" ]; then
+    lr_line=$(tail -1 "$STATE/last_run.txt")
+    lr_day=$(printf '%s' "$lr_line" | cut -c1-10 | tr -d '-')
+    lr_status=$(printf '%s' "$lr_line" | sed -n 's/.* status=\([^ ]*\).*/\1/p')
+    [ "$lr_day" = "$STAMP" ] && [ "$lr_status" = "OK" ] && _same_day_ok=1
+  fi
+  if [ "$_same_day_ok" = "1" ]; then
+    _today_out_ok=0
+    if ls -d "$OUT/${STAMP}_"*_"$VARIANT"/*.whl >/dev/null 2>&1; then
+      _today_out_ok=1
+    else
+      _latest_tgt=$(readlink -f "$OUT/latest-$VARIANT" 2>/dev/null || true)
+      case "$(basename "${_latest_tgt:-none}")" in
+        "${STAMP}_"*) [ -d "$_latest_tgt" ] && ls "$_latest_tgt"/*.whl >/dev/null 2>&1 && _today_out_ok=1 ;;
+      esac
+    fi
+    if [ "$_today_out_ok" = "1" ]; then
+      log "当天（$STAMP）已成功构建过 → 跳过本轮；要重建用 FORCE=1"
+      echo "$(date '+%F %T') variant=$VARIANT status=SKIPPED_UNCHANGED out=$(readlink -f "$OUT/latest-$VARIANT" 2>/dev/null) log=$LOG" > "$STATE/last_run.txt"
+      exit 0
+    fi
+  fi
+fi
+
 TA_SYNC=0; NP_SYNC=0
 bootstrap_repo "$TA_REPO" https://github.com/triton-lang/triton-ascend.git "$TA_BRANCH" "triton-ascend"
 bootstrap_repo "$NP_REPO" https://gitcode.com/Ascend/AscendNPU-IR.git "$NP_BRANCH" "AscendNPU-IR"
@@ -506,20 +684,6 @@ bootstrap_repo "$NP_REPO" https://gitcode.com/Ascend/AscendNPU-IR.git "$NP_BRANC
 [ -d "$NP_REPO/.git" ] && sync_repo "$NP_REPO" "$NP_BRANCH" "AscendNPU-IR" "${NP_COMMIT:-}" && NP_SYNC=1
 [ "$NP_SYNC" -eq 1 ] && update_submodules "$NP_REPO" "AscendNPU-IR"
 [ "$TA_SYNC" -eq 1 ] && update_submodules "$TA_REPO" "triton-ascend"
-
-# 一天一包：当天已经成功出过包 → 除非 FORCE=1，否则不再重编。
-# （手动再跑一次 all 时，若 NPUIR master 在前一天构建后又进过 commit，就会重编出同名不同内容的包；
-#   一包一天，别让它反复覆盖。）
-if [ "${FORCE:-0}" != "1" ] && [ -f "$STATE/last_run.txt" ]; then
-  lr_line=$(tail -1 "$STATE/last_run.txt")
-  lr_day=$(printf '%s' "$lr_line" | cut -c1-10 | tr -d '-')
-  lr_status=$(printf '%s' "$lr_line" | sed -n 's/.* status=\([^ ]*\).*/\1/p')
-  if [ "$lr_day" = "${STAMP:-$(date +%Y%m%d)}" ] && [ "$lr_status" = "OK" ]; then
-    log "当天（$lr_day）已成功构建过（status=$lr_status）→ 跳过本轮；要重建用 FORCE=1"
-    echo "$(date '+%F %T') variant=$VARIANT status=SKIPPED_UNCHANGED out=$(readlink -f "$OUT/latest-$VARIANT" 2>/dev/null) log=$LOG" > "$STATE/last_run.txt"
-    exit 0
-  fi
-fi
 
 # 与上次成功构建完全同 commit 时跳过（FORCE=1 强制重建）
 if [ "${FORCE:-0}" != "1" ] && [ "$TA_SYNC" -eq 1 ] && [ "$NP_SYNC" -eq 1 ] && [ -f "$STATE/last_success.txt" ]; then
@@ -538,9 +702,11 @@ if [ "${NP_SYNC:-0}" -eq 1 ]; then
   # bisheng/ccec 路径变了必须重配：否则 build.sh 复用已配置的 build 目录，ninja 里仍指向旧 ccec
   CANN_MARK=$NP_BUILD/.ws_daily_cann
   mkdir -p "$NP_BUILD"   # 首次运行时目录还不存在，否则下面的标记文件写不进去（下一轮会误判"编译器变化"→白删 cache 全量重配）
+  CMAKE_CLEANED=0
   if [ -f "$NP_BUILD/CMakeCache.txt" ] && [ "$(cat "$CANN_MARK" 2>/dev/null)" != "$CANN_BISHENG" ]; then
     log "[NPUIR] bisheng 编译器变化（$(cat "$CANN_MARK" 2>/dev/null || echo 无记录) → $CANN_BISHENG）→ 删 CMakeCache 强制重配"
     rm -f "$NP_BUILD/CMakeCache.txt"
+    CMAKE_CLEANED=1
   fi
   echo "$CANN_BISHENG" > "$CANN_MARK"
   # 源码 commit 变了也必须重配：cmake 只在 configure 时把 AscendNPU-IR 版本号写进生成头，
@@ -550,6 +716,7 @@ if [ "${NP_SYNC:-0}" -eq 1 ]; then
   if [ -f "$NP_BUILD/CMakeCache.txt" ] && [ -f "$NP_COMMIT_MARK" ] && [ "$(cat "$NP_COMMIT_MARK" 2>/dev/null)" != "$CUR_NP_FULL" ]; then
     log "[NPUIR] 源码 commit 变化（$(cut -c1-8 "$NP_COMMIT_MARK" 2>/dev/null) → ${CUR_NP_FULL:0:8}）→ 删 CMakeCache 强制重配（否则版本号不更新）"
     rm -f "$NP_BUILD/CMakeCache.txt"
+    CMAKE_CLEANED=1
   fi
   NP_CMD="export PATH=$PY311:$HOME/.local/bin:\$PATH; source $CANN_ENV >/dev/null 2>&1; cd $NP_REPO && ./build-tools/build.sh \
 --c-compiler $LLVM_PREBUILT/bin/clang --cxx-compiler $LLVM_PREBUILT/bin/clang++ \
@@ -562,7 +729,7 @@ if [ "${NP_SYNC:-0}" -eq 1 ]; then
   if [ $NP_BUILD_RC -ne 0 ]; then
     # 回退模式：ninja 在第一个失败目标处停住（且失败会删输出）。已知场景：设备调试模板需要的宏
     # CCE_PRINT_CC 在旧 CANN（<9.3.0）的 ccec 里没有；它们又是 meta_op.*.bc 的链接输入，
-    # 不处理会让 9 个模板库 .bc 全链不出来。做法：把这些源文件临时替换成空 TU，跑完链接/install 再还原。
+    # 不处理会让模板库 .bc 全链不出来。做法：把这些源文件临时替换成空 TU，跑完链接/install 再还原。
     RESCUE_LOG=$STATE/npuir_rescue.log
     FAILED_SRCS=$STATE/failed_srcs.txt
     log "[NPUIR] ↻ 回退模式：ninja -k 0 → 空 TU 顶替编不过的模板 → 重新链接"
@@ -570,16 +737,22 @@ if [ "${NP_SYNC:-0}" -eq 1 ]; then
     log "[NPUIR] ninja -k 0 退出码=$?（失败目标见 $RESCUE_LOG）"
     awk '/^FAILED:/{getline c; n=split(c,a," "); for(i=1;i<=n;i++) if (a[i] ~ /\.cpp$/) print a[i]}' "$RESCUE_LOG" | sort -u > "$FAILED_SRCS"
     if [ -s "$FAILED_SRCS" ]; then
+      STUBBED_ABS_PATHS=()
+      trap restore_stubbed_srcs EXIT
       while read -r s; do
         [ -f "$s" ] || continue
-        cp -a "$s" "$s.ws_daily_bak" && printf 'extern "C" { }\n' > "$s" && echo "$s" >> "$STATE/stubbed_srcs.txt"
+        s_abs=$(readlink -f "$s" 2>/dev/null || printf '%s' "$s")
+        s_rel=$(python3 -c 'import os,sys; a,b=sys.argv[1],sys.argv[2]; print(os.path.relpath(a,b) if os.path.commonpath([a,b])==b else os.path.basename(a))' "$s_abs" "$NP_REPO" 2>/dev/null || basename "$s_abs")
+        cp -a "$s_abs" "$s_abs.ws_daily_bak" && printf 'extern "C" { }\n' > "$s_abs" && STUBBED_ABS_PATHS+=("$s_abs") && echo "$s_rel" >> "$STATE/stubbed_srcs.txt"
       done < "$FAILED_SRCS"
-      log "[NPUIR] 顶替 $(wc -l < "$STATE/stubbed_srcs.txt") 个源文件（设备调试模板，缺 ccec 宏）：$(tr '\n' ' ' < "$FAILED_SRCS")"
+      log "[NPUIR] 顶替 $(wc -l < "$STATE/stubbed_srcs.txt") 个源文件（设备调试模板，缺 ccec 宏）：$(tr '\n' ' ' < "$STATE/stubbed_srcs.txt")"
       in_container "export PATH=$PY311:$HOME/.local/bin:\$PATH; cd $NP_BUILD && ninja -k 0 -j $JOBS" >>"$LOG" 2>&1
       log "[NPUIR] 顶替后 ninja 退出码=$?"
       in_container "export PATH=$PY311:$HOME/.local/bin:\$PATH; cd $NP_BUILD && ninja -k 0 install" >>"$LOG" 2>&1
       log "[NPUIR] ninja install 退出码=$?"
-      while read -r s; do [ -f "$s.ws_daily_bak" ] && mv -f "$s.ws_daily_bak" "$s"; done < "$STATE/stubbed_srcs.txt"
+      restore_stubbed_srcs
+      STUBBED_ABS_PATHS=()
+      trap - EXIT
       log "[NPUIR] 源码已还原（$(wc -l < "$STATE/stubbed_srcs.txt") 个）"
     else
       log "[NPUIR] 未从日志解析到失败源文件，跳过顶替"
@@ -603,7 +776,7 @@ if [ "${NP_SYNC:-0}" -eq 1 ]; then
   # 起因：$NP_BUILD/lib 下的 .bc 是"覆盖不删除"，若某目标本次没编成功，上一轮旧产物会被静默打进包。
   STALE_WARN=""
   if [ $NPUIR_OK -eq 1 ]; then
-    BC_TARGETS=$(ls "$NP_BUILD"/lib/host.bc "$NP_BUILD"/lib/meta_op.*.bc 2>/dev/null | xargs -r -n1 basename | sed 's|^|lib/|' | tr '\n' ' ')
+    BC_TARGETS=$(find "$NP_BUILD/lib" -maxdepth 1 -type f \( -name 'host*.bc' -o -name 'meta_op.*.bc' \) ! -name '*.linked.bc' -printf 'lib/%f ' 2>/dev/null || true)
     # 排除 CMake 每次都会跑的 "Re-checking globbed directories" / "Re-running CMake"，它们不是我们的产物
     PENDING=$(in_container "export PATH=$PY311:$HOME/.local/bin:\$PATH; cd $NP_BUILD && ninja -n bin/bishengir-opt bin/bishengir-compile bin/hivmc $BC_TARGETS 2>/dev/null | grep -E '^\[' | grep -vE 'Re-checking globbed directories|Re-running CMake' | wc -l" || echo "?")
     if [ "${PENDING:-?}" = "0" ]; then
@@ -616,19 +789,31 @@ if [ "${NP_SYNC:-0}" -eq 1 ]; then
   [ $NPUIR_OK -eq 1 ] && log "[NPUIR] ✅ 产物齐全：$("$NP_BUILD/bin/bishengir-opt" --version 2>&1 | head -1)"
 
   # 版本自检：包内 bishengir 自报的 commit 必须等于当前源码 HEAD。
-  # 不等 = cmake 的生成头没更新（configure 没跑），会静默把旧版本号打进包（2026-11-17 在 stable 线上发现：
-  # 源码已是 1389120d，包内仍报 0c87c174（11-09），连续 6 个 stable 包都这样）。
+  # 不等 = cmake 的生成头没更新（configure 没跑），会静默把旧版本号打进包（2026-11-17 在 stable 线上发现）。
   BISH_VER_MISMATCH=""
   if [ $NPUIR_OK -eq 1 ]; then
     BISH_VER_LINE=$("$NP_BUILD/bin/bishengir-opt" --version 2>&1 | head -1)
-    if printf '%s' "$BISH_VER_LINE" | grep -q "${CUR_NP_FULL:0:8}"; then
+    if [[ "$BISH_VER_LINE" != *"${CUR_NP_FULL:0:8}"* ]] && [ "${NP_BUILD_RC:-1}" -eq 0 ] && [ "$CMAKE_CLEANED" -eq 0 ]; then
+      log "[NPUIR] ⚠️ 版本自检失败（$BISH_VER_LINE 不含 ${CUR_NP_FULL:0:8}）→ 删 CMakeCache 强制重配重试一次"
+      rm -f "$NP_BUILD/CMakeCache.txt" "$NP_COMMIT_MARK"
+      CMAKE_CLEANED=1
+      in_container "$NP_CMD" >>"$LOG" 2>&1
+      NP_BUILD_RC=$?
+      log "[NPUIR] 重试 build.sh 退出码=$NP_BUILD_RC"
+      BISH_VER_LINE=$("$NP_BUILD/bin/bishengir-opt" --version 2>&1 | head -1)
+    fi
+    if [[ "$BISH_VER_LINE" == *"${CUR_NP_FULL:0:8}"* ]]; then
       log "[NPUIR] 版本自检 ✅ 包内 bishengir 自报 commit = 源码 HEAD ${CUR_NP_FULL:0:8}"
       echo "$CUR_NP_FULL" > "$NP_COMMIT_MARK"
     else
       BISH_VER_MISMATCH="包内 bishengir 版本不含源码 HEAD ${CUR_NP_FULL:0:8}（$BISH_VER_LINE）"
-      log "[NPUIR] ⚠️ 版本自检失败：$BISH_VER_MISMATCH"
-      log "[NPUIR]    → 已删 CMakeCache，下次运行强制重配；本轮包内版本号偏旧"
       rm -f "$NP_BUILD/CMakeCache.txt" "$NP_COMMIT_MARK"
+      if [ "${ALLOW_VERSION_MISMATCH:-0}" = "1" ]; then
+        log "[NPUIR] ⚠️ 版本自检失败（ALLOW_VERSION_MISMATCH=1，仅告警）：$BISH_VER_MISMATCH"
+      else
+        log "[NPUIR] ❌ 版本自检失败，拒绝打包旧工具链：$BISH_VER_MISMATCH"
+        NPUIR_OK=0
+      fi
     fi
   fi
 else
@@ -649,7 +834,7 @@ if [ $NPUIR_OK -eq 1 ]; then
   #   · A3/910B 路径（`runBiShengIRPipeline`）也只把 `hivmc` 用于**版本探测**（`detectHIVMCVersion("hivmc")` →
   #     `$BISHENG_INSTALL_PATH` → `$PATH`，失败仅 warning、可用 --hivmc-version 指定），流水线同样 in-process
   #   · 源码里 `hivmc-a5` 有 **0 个调用点**（只有闭源时代遗留的子工程 target 名、测试 RUN 行、上游 packaging 的 cp）
-  #   · a5 实测（2026-09-24，包 79d156db）：包内删掉 hivmc-a5 后 chunk_gla_fwd_o_gk 10/10 通过，
+  #   · 实测（2026-09-24，包 79d156db）：包内删掉 hivmc-a5 后回归 10/10 通过，
   #     且 PATH 金丝雀 0 次拦截（连 CANN 那份都没被回退调用）
   #   · 收益：wheel 里少一份独立压缩 ≈43MB（zip 不做内容去重）
   # 只收最终产物：排除 *.bc.linked.bc（llvm-link 的中间文件，正常构建会自己删，异常时会残留在 lib/ 下）
@@ -696,17 +881,7 @@ if [ "${TA_SYNC:-0}" -eq 1 ]; then
   #   3.6.0      → .post<date> （3.6.0.post20261215）
   # 上游 main-dev 的 version.txt 改成 3.6.0.post 后，旧逻辑只判 "dev"，会再拼一个 .post
   # → 3.6.0.post.post<date>（PEP440 非法）→ bdist_wheel 直接 InvalidVersion
-  case "$(tr -d '[:space:]' < "$TA_REPO/version.txt" 2>/dev/null)" in
-    *dev*)  VSFX="$VERDATE" ;;
-    *post*)
-      # 上游把 main-dev 的 version.txt 改成 3.6.0.post 之后，dev 与 stable 的版本形式一样
-      # （都是 3.6.0.post<日期>+git<TA sha>）→ 万一两条线 TA commit 相同就撞文件名，
-      # 后发的 publish 会"已存在 → 跳过"，那个变体当天就丢了。
-      # 给 dev 线加 .dev 标记，保证两条线永远不同名（stable 保持 3.6.0.post<日期>+git…）。
-      if [ "${VARIANT:-}" = "dev" ]; then VSFX="${VERDATE}.dev"; else VSFX="$VERDATE"; fi
-      ;;
-    *)      VSFX=".post$VERDATE" ;;
-  esac
+  VSFX=$(compute_version_suffix "$(cat "$TA_REPO/version.txt" 2>/dev/null)" "$VERDATE" "${VARIANT:-}")
   fixup_bufferization_api
   log "[TA] 构建 wheel（入口 $ENTRY，bishengir 注入=$([ $NPUIR_OK -eq 1 ] && echo 是 || echo 否)，版本后缀=${VSFX}，基础版本=$(cat "$TA_REPO/version.txt" 2>/dev/null)）"
   # ~/.local/bin 前置：真 ccache 4.14.3 装在那里（Triton 构建走 TRITON_BUILD_WITH_CCACHE=true，从 PATH 取 ccache）
@@ -715,13 +890,25 @@ TRITON_WHEEL_VERSION_SUFFIX='$VSFX' \
 TRITON_BUILD_WITH_CCACHE=true TRITON_BUILD_WITH_CLANG_LLD=true TRITON_BUILD_PROTON=OFF \
 TRITON_APPEND_CMAKE_ARGS='-DTRITON_BUILD_UT=OFF'; $BISH python $ENTRY bdist_wheel"
   in_container "$TA_CMD" >>"$LOG" 2>&1
-  log "[TA] bdist_wheel 退出码=$?"
+  TA_BUILD_RC=$?
+  log "[TA] bdist_wheel 退出码=$TA_BUILD_RC"
   WHL=$(ls -t "$TA_REPO"/dist/*.whl 2>/dev/null | head -1)
-  if [ -n "$WHL" ]; then
-    log "[TA] ✅ 产出 $(basename "$WHL") $(du -h "$WHL" | cut -f1)"
-  else
+  BUNDLED="0 项"
+  if [ "$TA_BUILD_RC" -ne 0 ]; then
+    log "[TA] ❌ bdist_wheel 失败（退出码=$TA_BUILD_RC）"
+    TA_OK=0
+  elif [ -z "$WHL" ]; then
     log "[TA] ❌ dist/ 下没有 wheel"
     TA_OK=0
+  elif [ $NPUIR_OK -eq 1 ]; then
+    if BUNDLED=$(validate_wheel_bundle "$WHL"); then
+      log "[TA] ✅ 产出 $(basename "$WHL") $(du -h "$WHL" | cut -f1)（bishengir: $BUNDLED）"
+    else
+      log "[TA] ❌ wheel 内缺少必需的 bishengir 工具链文件：$BUNDLED"
+      TA_OK=0
+    fi
+  else
+    log "[TA] ✅ 产出 $(basename "$WHL") $(du -h "$WHL" | cut -f1)（无 bishengir 注入）"
   fi
 else
   log "[TA] ❌ 源码同步失败，跳过构建"
@@ -737,13 +924,6 @@ if [ $TA_OK -eq 1 ] && [ -n "$WHL" ]; then
   mkdir -p "$OUTDIR"
   cp -f "$WHL" "$OUTDIR"/
   [ $NPUIR_OK -eq 1 ] && tar -czf "$OUTDIR/bishengir-payload-npuir${NP8}.tar.gz" -C "$PAYLOAD" .
-  BUNDLED=$(python3 - "$WHL" <<'PY' 2>/dev/null || echo "?"
-import sys, zipfile
-z = zipfile.ZipFile(sys.argv[1])
-n = [x for x in z.namelist() if "bishengir/" in x]
-print(f"{len(n)} 项")
-PY
-)
   {
     echo "=== ws_daily BUILD INFO ==="
     echo "date: $(date '+%F %T %Z')"
@@ -758,23 +938,27 @@ PY
     echo "NPUIR 构建: build.sh 退出码=${NP_BUILD_RC:-?}$([ "${NP_BUILD_RC:-1}" -ne 0 ] && [ $NPUIR_OK -eq 1 ] && echo '（已用 ninja -k 0 + 空 TU 顶替回退）')"
     echo "空 TU 顶替的模板源文件: $([ -s "$STATE/stubbed_srcs.txt" ] && tr '\n' ' ' < "$STATE/stubbed_srcs.txt" || echo 无)"
     echo "模板库缺失: ${MISSING_BC:-无}"
-    echo "模板库条目: $(ls "$PAYLOAD/lib"/*.bc 2>/dev/null | wc -l) 个 .bc"
+    echo "模板库条目: $([ $NPUIR_OK -eq 1 ] && echo "$(ls "$PAYLOAD/lib"/*.bc 2>/dev/null | wc -l) 个 .bc" || echo "0 个 .bc")"
     echo "产物新鲜度: ${STALE_WARN:-全新（ninja 无待办）}"
     [ -n "${BISH_VER_MISMATCH:-}" ] && echo "⚠️ bishengir 版本自检失败: $BISH_VER_MISMATCH"
     echo "payload: $([ $NPUIR_OK -eq 1 ] && echo "bishengir-payload-npuir${NP8}.tar.gz ($(du -sh "$PAYLOAD" | cut -f1))" || echo "无")"
-    echo "容器: $CONTAINER (Ubuntu 20.04/glibc 2.31)  jobs=$JOBS  log=$LOG"
+    echo "构建环境: ${BUILD_ENV_STR:-unknown}  jobs=$JOBS  log=$LOG"
     echo "cann: $CANN_ROOT ($("$CANN_BISHENG/ccec" --version 2>/dev/null | grep -oE 'clang version [0-9.]+' | head -1))"
     echo
     echo "--- triton-ascend commit ---"; git -C "$TA_REPO" log -1 --format='%H%n%cd%n%s%n%n%B'
     echo "--- AscendNPU-IR commit ---"; git -C "$NP_REPO" log -1 --format='%H%n%cd%n%s%n%n%B' 2>/dev/null
     echo "--- triton-ascend submodules ---"; git -C "$TA_REPO" submodule status
     echo "--- AscendNPU-IR submodules ---"; git -C "$NP_REPO" submodule status 2>/dev/null
-    echo "--- bishengir 版本 ---"; "$PAYLOAD/bin/bishengir-opt" --version 2>&1 | head -3
+    echo "--- bishengir 版本 ---"
+    if [ $NPUIR_OK -eq 1 ]; then "$PAYLOAD/bin/bishengir-opt" --version 2>&1 | head -3; else echo "NPUIR 构建失败，无工具链"; fi
     # ⚠️ 只列真实产物：BUILD_INFO.txt 是这次重定向的目标（此刻为空/半成品），把它的 hash 写进自己毫无意义
     echo "--- 产物 md5 ---"; (cd "$OUTDIR" && for f in ./*; do [ "$(basename "$f")" = BUILD_INFO.txt ] || md5sum "$f"; done 2>/dev/null)
   } > "$OUTDIR/BUILD_INFO.txt"
   ln -sfn "$OUTDIR" "$OUT/latest-$VARIANT"
   log "[打包] $OUTDIR（wheel + payload + BUILD_INFO）"
+
+  # 先清理过期产物再刷新 INDEX.md，保证索引与目录一致
+  prune_old_outputs
 
   # INDEX.md（含变体列）
   {
@@ -805,9 +989,6 @@ PY
       log "[发布] ⚠️ 退出码=$?（未配置凭据会走到这里，属预期；细节见日志）"
     fi
   fi
-
-  # 清理旧产物：超过 KEEP_DAYS 天且不是最新 KEEP_MIN 份
-  find "$OUT" -maxdepth 1 -mindepth 1 -type d -mtime +"$KEEP_DAYS" 2>/dev/null | sort | head -n -"$KEEP_MIN" | xargs -r rm -rf
 fi
 
 # ------------------------------------------------------------------ 6. 收尾
@@ -824,6 +1005,7 @@ case "$STATUS" in
 esac
 if [ "$STATUS" = OK ]; then
   echo "$(git -C "$TA_REPO" rev-parse HEAD) $(git -C "$NP_REPO" rev-parse HEAD)" > "$STATE/last_success.txt"
+  echo "$STAMP" > "$STATE/last_ok_day.txt"
 else
   exit 1
 fi
